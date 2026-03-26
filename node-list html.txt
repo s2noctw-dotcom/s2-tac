@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>機櫃資料管理系統 | GitHub Edition</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js" type="module"></script>
+    <script src="https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js" type="module"></script>
+    <script src="https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js" type="module"></script>
+    <style>
+        body {
+            background-color: #0f172a;
+            color: #e2e8f0;
+            font-family: system-ui, -apple-system, sans-serif;
+            margin: 0;
+            min-height: 100vh;
+        }
+        .glass-card {
+            background: rgba(30, 41, 59, 0.8);
+            backdrop-filter: blur(12px);
+            border: 1px solid rgba(255, 255, 255, 0.08);
+            transition: transform 0.2s ease;
+        }
+        input {
+            background: #1e293b;
+            border: 1px solid #334155;
+            color: white;
+            padding: 4px 6px;
+            border-radius: 4px;
+            width: 100%;
+            transition: all 0.2s;
+            font-size: 0.8125rem;
+        }
+        input:focus {
+            outline: 2px solid #3b82f6;
+            background: #0f172a;
+            border-color: transparent;
+        }
+        .table-container {
+            overflow-x: auto;
+            border-radius: 8px;
+        }
+        th {
+            background: #334155;
+            color: #94a3b8;
+            font-size: 0.7rem;
+            text-transform: uppercase;
+            padding: 6px;
+            min-width: 60px;
+        }
+        .animate-fade-in {
+            animation: fadeIn 0.4s ease-out;
+        }
+        @keyframes fadeIn {
+            from { opacity: 0; transform: translateY(10px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
+        ::-webkit-scrollbar { width: 8px; height: 8px; }
+        ::-webkit-scrollbar-track { background: #0f172a; }
+        ::-webkit-scrollbar-thumb { background: #475569; border-radius: 4px; }
+    </style>
+</head>
+<body class="p-4 md:p-8">
+    <div id="app" class="max-w-full mx-auto">
+        <header class="flex flex-col md:flex-row justify-between items-start md:items-center mb-8 gap-4 px-2">
+            <div>
+                <h1 class="text-3xl font-bold text-white tracking-tight flex items-center gap-3">
+                    機櫃管理系統
+                    <span id="syncIndicator" class="w-2 h-2 rounded-full bg-red-500 shadow-[0_0_8px_rgba(239,68,68,0.5)]"></span>
+                </h1>
+                <p id="subTitle" class="text-slate-400 text-sm mt-1">環境初始化中...</p>
+            </div>
+            <div class="flex gap-2 w-full md:w-auto">
+                <button id="addRackBtn" class="flex-1 md:flex-none bg-blue-600 hover:bg-blue-500 text-white px-4 py-2 rounded-lg text-sm transition-all shadow-lg active:scale-95">＋ 新增機櫃</button>
+                <button id="saveBtn" class="flex-1 md:flex-none bg-emerald-600 hover:bg-emerald-500 text-white px-4 py-2 rounded-lg text-sm transition-all flex items-center justify-center gap-2 shadow-lg active:scale-95">
+                    <span id="saveStatus">保存所有變更</span>
+                </button>
+            </div>
+        </header>
+
+        <div id="loading" class="text-center py-20 glass-card rounded-2xl mx-2">
+            <div id="spinner" class="inline-block animate-spin rounded-full h-10 w-10 border-4 border-blue-500 border-t-transparent"></div>
+            <p id="loadingText" class="mt-4 text-slate-300 font-medium">正在建立雲端連線...</p>
+        </div>
+
+        <div id="rackList" class="grid grid-cols-1 gap-8"></div>
+    </div>
+
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, getDoc, setDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // --- Firebase 配置 ---
+        const rawConfig = {
+            apiKey: "在此貼上您的 apiKey",
+            authDomain: "在此貼上您的 authDomain",
+            projectId: "在此貼上您的 projectId",
+            storageBucket: "在此貼上您的 storageBucket",
+            messagingSenderId: "在此貼上您的 messagingSenderId",
+            appId: "在此貼上您的 appId"
+        };
+
+        const clean = (obj) => {
+            const newObj = {};
+            for (let key in obj) {
+                newObj[key] = typeof obj[key] === 'string' ? obj[key].trim().replace(/["']/g, "") : obj[key];
+            }
+            return newObj;
+        };
+
+        const firebaseConfig = clean(rawConfig);
+
+        const reportError = (msg) => {
+            document.getElementById('loading').innerHTML = `
+                <div class="bg-red-900/20 border border-red-500/50 text-red-200 p-8 rounded-xl max-w-lg mx-auto text-center">
+                    <div class="text-4xl mb-4">⚠️</div>
+                    <p class="font-bold text-lg mb-2">啟動發生障礙</p>
+                    <p class="opacity-80 text-sm mb-6">${msg}</p>
+                    <button onclick="location.reload()" class="w-full bg-blue-600 py-2 rounded-lg font-bold">重新嘗試連線</button>
+                </div>
+            `;
+            document.getElementById('subTitle').innerText = "連線失敗";
+        };
+
+        if (firebaseConfig.apiKey && !firebaseConfig.apiKey.includes("在此貼上")) {
+            try {
+                const app = initializeApp(firebaseConfig);
+                const auth = getAuth(app);
+                const db = getFirestore(app);
+                const appId = typeof __app_id !== 'undefined' ? __app_id : 'rack-manager-pro';
+                
+                let rackData = [];
+                let isInitialized = false;
+
+                const defaultData = [
+                    {
+                        id: "g10-1",
+                        name: "機櫃 G10-1",
+                        headers: ["類型", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17"],
+                        rows: [
+                            ["A (正)", "13180", "13199", "13190", "13138", "13092", "13078", "13099", "13223", "11134", "07109", "05007", "07223"],
+                            ["B (備)", "13180", "13199", "13190", "13138", "13092", "13078", "13099", "13223", "", "", "", ""],
+                            ["C (正)", "13108", "13126", "13146", "13101", "13086", "13073", "13102", "13232", "07086", "07110", "11067", "13127"],
+                            ["D (備)", "13108", "13126", "13146", "13101", "13086", "13073", "", "13232", "", "", "", ""]
+                        ]
+                    }
+                ];
+
+                const getDocRef = () => doc(db, 'artifacts', appId, 'public', 'data', 'configCollection', 'mainConfig');
+
+                onAuthStateChanged(auth, async (user) => {
+                    if (user && !isInitialized) {
+                        isInitialized = true;
+                        document.getElementById('loadingText').innerText = "讀取雲端機櫃資料...";
+                        await loadData();
+                    } else if (!user) {
+                        await signInAnonymously(auth).catch(e => reportError("無法取得臨時訪問權限: " + e.message));
+                    }
+                });
+
+                async function loadData() {
+                    try {
+                        const docSnap = await getDoc(getDocRef());
+                        if (docSnap.exists()) {
+                            const data = docSnap.data();
+                            rackData = typeof data.racks === 'string' ? JSON.parse(data.racks) : (data.racks || []);
+                        } else {
+                            rackData = defaultData;
+                        }
+                        render();
+                        document.getElementById('syncIndicator').className = "w-2 h-2 rounded-full bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.5)]";
+                    } catch (err) {
+                        reportError("Firestore 資料庫讀取失敗，請確認資料庫已建立且規則正確。");
+                    }
+                }
+
+                async function saveDataToCloud() {
+                    await setDoc(getDocRef(), { 
+                        racks: JSON.stringify(rackData),
+                        lastUpdated: new Date().toISOString()
+                    });
+                }
+
+                function render() {
+                    const container = document.getElementById('rackList');
+                    document.getElementById('loading').classList.add('hidden');
+                    document.getElementById('subTitle').innerText = "已連線至雲端資料庫";
+                    container.innerHTML = '';
+
+                    rackData.forEach((rack, rackIdx) => {
+                        const card = document.createElement('div');
+                        card.className = 'glass-card p-6 rounded-2xl animate-fade-in mx-2';
+                        card.innerHTML = `
+                            <div class="flex justify-between items-center mb-6 border-b border-slate-700/50 pb-4">
+                                <input type="text" class="text-xl font-bold bg-transparent border-none w-auto focus:ring-0 p-0 text-white" value="${rack.name}" onchange="window.updateRackName(${rackIdx}, this.value)">
+                                <button onclick="window.deleteRack(${rackIdx})" class="text-[10px] text-slate-500 hover:text-red-400 uppercase tracking-widest font-bold">Delete Rack</button>
+                            </div>
+                            <div class="table-container">
+                                <table class="w-full text-left border-separate border-spacing-1">
+                                    <thead>
+                                        <tr>
+                                            ${rack.headers.map((h, i) => `
+                                                <th class="rounded-md relative group">
+                                                    <input type="text" value="${h}" class="text-[10px] p-1 h-7 bg-slate-800/60 border-transparent focus:bg-slate-900 font-bold text-slate-300 text-center" onchange="window.updateHeader(${rackIdx}, ${i}, this.value)">
+                                                    <button onclick="window.deleteColumn(${rackIdx}, ${i})" class="absolute -top-1 -right-1 opacity-0 group-hover:opacity-100 bg-red-500 text-white rounded-full w-4 h-4 flex items-center justify-center text-[10px] shadow-lg">×</button>
+                                                </th>
+                                            `).join('')}
+                                            <th class="w-8 text-center"><button onclick="window.addColumn(${rackIdx})" class="text-blue-400 text-xl hover:scale-125 transition-transform">＋</button></th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        ${rack.rows.map((row, rowIdx) => `
+                                            <tr class="group">
+                                                ${row.map((cell, cellIdx) => `
+                                                    <td class="p-0">
+                                                        <input type="text" value="${cell}" class="bg-transparent border-transparent hover:border-slate-600 focus:bg-slate-900 text-sm text-center" onchange="window.updateCell(${rackIdx}, ${rowIdx}, ${cellIdx}, this.value)">
+                                                    </td>
+                                                `).join('')}
+                                                <td class="text-center">
+                                                    <button onclick="window.deleteRow(${rackIdx}, ${rowIdx})" class="opacity-0 group-hover:opacity-100 text-slate-500 hover:text-red-400 transition-colors">×</button>
+                                                </td>
+                                            </tr>
+                                        `).join('')}
+                                    </tbody>
+                                </table>
+                                <div class="mt-4 flex justify-between items-center">
+                                    <button onclick="window.addRow(${rackIdx})" class="text-xs font-semibold text-blue-400 hover:text-blue-300 flex items-center gap-1">
+                                        <span>＋ 新增橫列</span>
+                                    </button>
+                                    <span class="text-[9px] font-mono text-slate-600">REF: ${rack.id}</span>
+                                </div>
+                            </div>
+                        `;
+                        container.appendChild(card);
+                    });
+                }
+
+                window.updateRackName = (rIdx, val) => { rackData[rIdx].name = val; };
+                window.updateHeader = (rIdx, hIdx, val) => { rackData[rIdx].headers[hIdx] = val; };
+                window.updateCell = (rIdx, rowIdx, cIdx, val) => { rackData[rIdx].rows[rowIdx][cIdx] = val; };
+                window.addRow = (rIdx) => { rackData[rIdx].rows.push(new Array(rackData[rIdx].headers.length).fill("")); render(); };
+                window.deleteRow = (rIdx, rowIdx) => { rackData[rIdx].rows.splice(rowIdx, 1); render(); };
+                window.addColumn = (rIdx) => { rackData[rIdx].headers.push("New"); rackData[rIdx].rows.forEach(row => row.push("")); render(); };
+                window.deleteColumn = (rIdx, cIdx) => { if (rackData[rIdx].headers.length > 1) { rackData[rIdx].headers.splice(cIdx, 1); rackData[rIdx].rows.forEach(row => row.splice(cIdx, 1)); render(); } };
+                window.deleteRack = (rIdx) => { if(confirm("確定永久刪除此機櫃資料？")) { rackData.splice(rIdx, 1); render(); } };
+
+                document.getElementById('addRackBtn').onclick = () => {
+                    rackData.push({ id: "R"+Math.floor(Math.random()*1000), name: "新機櫃", headers: ["類型", "數據"], rows: [["項目", ""]] });
+                    render();
+                };
+
+                document.getElementById('saveBtn').onclick = async () => {
+                    const status = document.getElementById('saveStatus');
+                    const btn = document.getElementById('saveBtn');
+                    btn.disabled = true;
+                    status.innerText = "資料同步中...";
+                    try {
+                        await saveDataToCloud();
+                        status.innerText = "✅ 儲存成功";
+                        setTimeout(() => {
+                            status.innerText = "保存所有變更";
+                            btn.disabled = false;
+                        }, 2000);
+                    } catch (e) { 
+                        status.innerText = "❌ 儲存失敗"; 
+                        btn.disabled = false;
+                    }
+                };
+            } catch (e) {
+                reportError("Firebase 初始化出錯: " + e.message);
+            }
+        } else {
+            reportError("請先填入 Firebase 配置參數。");
+        }
+    </script>
+</body>
+</html>
